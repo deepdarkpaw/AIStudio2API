@@ -20,12 +20,16 @@ var ErrFunctionTabUnavailable = errors.New("没有最后一轮是本请求回应
 
 // functionTab 查找可续接 contents 函数结果的空闲标签页（输入框无未发内容，且 contents 恰在其后追加 model+user 两轮）
 // 调用方须持有 worker.mu
-func (worker *Worker) functionTab(contents []json.RawMessage, conversationKey string) *chatTab {
+func (worker *Worker) functionTab(contents []json.RawMessage, conversationKey, systemFingerprint, toolsFingerprint string) *chatTab {
 	for _, tab := range worker.chats {
 		if tab.busy || tab.unsent || tab.contents == nil || nextChatAction(tab.contents, contents) != chatContinue {
 			continue
 		}
 		if conversationKey != "" && tab.conversationKey != conversationKey {
+			continue
+		}
+		if (conversationKey != "" || systemFingerprint != "" || toolsFingerprint != "") &&
+			(tab.conversationSystemFP != systemFingerprint || tab.conversationToolsFP != toolsFingerprint) {
 			continue
 		}
 		return tab
@@ -40,7 +44,7 @@ func (worker *Worker) ContinuesFunctionCallContents(contents []json.RawMessage) 
 	}
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
-	return worker.functionTab(contents, "") != nil
+	return worker.functionTab(contents, "", "", "") != nil
 }
 
 // ContinuesFunctionCall 判断请求体 body 是否可作为某空闲标签页上一轮函数调用的响应直接提交
@@ -52,10 +56,10 @@ func (worker *Worker) ContinuesFunctionCall(body []byte) bool {
 	return worker.ContinuesFunctionCallContents(contents)
 }
 
-func (worker *Worker) acquireFunctionChat(contents []json.RawMessage, conversationKey string) (*chatTab, error) {
+func (worker *Worker) acquireFunctionChat(contents []json.RawMessage, conversationKey, systemFingerprint, toolsFingerprint string) (*chatTab, error) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
-	tab := worker.functionTab(contents, conversationKey)
+	tab := worker.functionTab(contents, conversationKey, systemFingerprint, toolsFingerprint)
 	if tab == nil {
 		return nil, ErrFunctionTabUnavailable
 	}

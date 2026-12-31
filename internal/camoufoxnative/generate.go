@@ -33,10 +33,13 @@ type GenerateTurn struct {
 	Contents []json.RawMessage
 	// ConversationKey 是调用方提供的逻辑会话亲和键，只在本地标签页池中使用。
 	ConversationKey string
-	ProofStart      int
-	ProofEnd        int
-	Digest          string
-	Result          string
+	// SystemFingerprint 与 ToolsFingerprint 防止动态 skill、系统提示或工具声明变化后错误续接旧页面。
+	SystemFingerprint string
+	ToolsFingerprint  string
+	ProofStart        int
+	ProofEnd          int
+	Digest            string
+	Result            string
 	// Step 在进入每个界面步骤与页面发出 GenerateContent 时回调
 	Step func(GenerateStep)
 }
@@ -99,6 +102,8 @@ type chatTab struct {
 	conversationKey string
 	// conversationImplicit 表示没有外部 key 时按完整历史匹配的短期隐式绑定。
 	conversationImplicit    bool
+	conversationSystemFP    string
+	conversationToolsFP     string
 	conversationLastUsed    time.Time
 	conversationExpiryTimer *time.Timer
 	conversationExpiryGen   uint64
@@ -1631,9 +1636,9 @@ func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (response
 	var tab *chatTab
 	model := generateModel(turn.Body)
 	if turn.Result != "" {
-		tab, err = worker.acquireFunctionChat(contents, turn.ConversationKey)
+		tab, err = worker.acquireFunctionChat(contents, turn.ConversationKey, turn.SystemFingerprint, turn.ToolsFingerprint)
 	} else {
-		tab, err = worker.acquireChat(acquireCtx, model, turn.ConversationKey, contents)
+		tab, err = worker.acquireChat(acquireCtx, model, turn.ConversationKey, turn.SystemFingerprint, turn.ToolsFingerprint, contents)
 	}
 	var unboost func()
 	if err == nil {
@@ -2499,7 +2504,7 @@ func (worker *Worker) expireConversation(tab *chatTab, gen uint64) {
 
 // acquireChat 取得与 conversationKey 绑定的界面对话标签页并标为忙碌。
 // 已绑定会话只复用自己的标签页；新会话只取得空白标签页，不会破坏其他会话的页面。
-func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey string, contents []json.RawMessage) (*chatTab, error) {
+func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey, systemFingerprint, toolsFingerprint string, contents []json.RawMessage) (*chatTab, error) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	waited := false
@@ -2519,7 +2524,8 @@ func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey st
 					if tab.busy || now.Before(tab.awaitingFunctionUntil) || tab.resetting {
 						boundBusy = true
 					} else if model == "" || tab.model == "" || tab.model == model {
-						if len(contents) == 0 || tab.contents == nil || nextChatAction(tab.contents, contents) != chatNew {
+						fingerprintsMatch := tab.conversationSystemFP == systemFingerprint && tab.conversationToolsFP == toolsFingerprint
+						if fingerprintsMatch && (len(contents) == 0 || tab.contents == nil || nextChatAction(tab.contents, contents) != chatNew) {
 							if bound == nil || tab.conversationLastUsed.After(bound.conversationLastUsed) {
 								bound = tab
 							}
@@ -2531,7 +2537,8 @@ func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey st
 			if tab.busy || tab.resetting || now.Before(tab.awaitingFunctionUntil) {
 				continue
 			}
-			if conversationKey == "" && len(contents) > 0 && tab.contents != nil && !tab.unsent {
+			if conversationKey == "" && len(contents) > 0 && tab.contents != nil && !tab.unsent &&
+				tab.conversationSystemFP == systemFingerprint && tab.conversationToolsFP == toolsFingerprint {
 				action := nextChatAction(tab.contents, contents)
 				if action == chatContinue || action == chatRerun {
 					compatibleCount++
@@ -2569,8 +2576,11 @@ func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey st
 			stopConversationExpiryLocked(chosen)
 			chosen.busy = true
 			chosen.awaitingFunctionUntil = time.Time{}
+			chosen.conversationSystemFP = systemFingerprint
+			chosen.conversationToolsFP = toolsFingerprint
 			if conversationKey != "" {
 				chosen.conversationKey = conversationKey
+				chosen.conversationImplicit = false
 				chosen.conversationLastUsed = now
 			}
 			worker.useTab(chosen.contextID)
@@ -2865,6 +2875,8 @@ func (worker *Worker) resetChat(tab *chatTab) {
 	stopConversationExpiryLocked(tab)
 	tab.conversationKey = ""
 	tab.conversationImplicit = false
+	tab.conversationSystemFP = ""
+	tab.conversationToolsFP = ""
 	tab.conversationLastUsed = time.Time{}
 	tab.busy, tab.resetting = false, false
 	needIdleSwitch := !closed && tab.desiredModel != "" && tab.desiredModel != tab.model && !tab.unselectable[tab.desiredModel] &&

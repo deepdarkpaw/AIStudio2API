@@ -578,14 +578,17 @@ func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerato
 	digest := proofDigest(request)
 	var result string
 	var contents []json.RawMessage
+	var systemFingerprint, toolsFingerprint string
 	if meta := request.bodyMeta(); meta != nil {
 		result = meta.FunctionResult
 		contents = meta.Contents
+		systemFingerprint, toolsFingerprint = meta.SystemFingerprint, meta.ToolsFingerprint
 	}
 	body, proofAt := materializeProtectedBody(request)
 	worker.setPhase(WorkerBusy)
 	response, err := generator.Generate(ctx, camoufoxnative.GenerateTurn{
 		Body: body, Contents: contents, ConversationKey: request.ConversationKey,
+		SystemFingerprint: systemFingerprint, ToolsFingerprint: toolsFingerprint,
 		ProofStart: proofAt, ProofEnd: proofAt + len("null"), Digest: digest, Result: result,
 		Step: func(step camoufoxnative.GenerateStep) {
 			if step == camoufoxnative.StepSent {

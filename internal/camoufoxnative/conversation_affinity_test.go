@@ -24,7 +24,7 @@ func TestAcquireChatKeepsConversationAffinity(t *testing.T) {
 	}
 	defer cleanup()
 
-	first, err := worker.acquireChat(context.Background(), firstTab.model, "session-a", nil)
+	first, err := worker.acquireChat(context.Background(), firstTab.model, "session-a", "system-a", "tools-a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestAcquireChatKeepsConversationAffinity(t *testing.T) {
 	worker.scheduleConversationExpiryLocked(first)
 	worker.mu.Unlock()
 
-	reused, err := worker.acquireChat(context.Background(), firstTab.model, "session-a", nil)
+	reused, err := worker.acquireChat(context.Background(), firstTab.model, "session-a", "system-a", "tools-a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestAcquireChatKeepsConversationAffinity(t *testing.T) {
 	reused.busy = false
 	worker.mu.Unlock()
 
-	other, err := worker.acquireChat(context.Background(), firstTab.model, "session-b", nil)
+	other, err := worker.acquireChat(context.Background(), firstTab.model, "session-b", "system-a", "tools-a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestAcquireChatMatchesImplicitHistoryBinding(t *testing.T) {
 		worker.mu.Unlock()
 	}()
 
-	chosen, err := worker.acquireChat(context.Background(), firstTab.model, "", slicesCloneRaw(firstTab.contents))
+	chosen, err := worker.acquireChat(context.Background(), firstTab.model, "", "", "", slicesCloneRaw(firstTab.contents))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestAcquireChatDoesNotUseBoundTabForNewSession(t *testing.T) {
 		worker.mu.Unlock()
 	}()
 
-	chosen, err := worker.acquireChat(context.Background(), bound.model, "session-b", nil)
+	chosen, err := worker.acquireChat(context.Background(), bound.model, "session-b", "system-b", "tools-b", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

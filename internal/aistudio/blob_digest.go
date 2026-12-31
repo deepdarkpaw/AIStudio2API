@@ -339,10 +339,13 @@ type generateTurnMeta struct {
 
 // GenerateBodyMeta 保存 GenerateContent 编码或单遍扫描时提取的轻量元数据，供运行时直接读取
 type GenerateBodyMeta struct {
-	Model               string
-	ThinkingLevel       int64
-	SystemRaw           json.RawMessage
-	ToolsRaw            json.RawMessage
+	Model         string
+	ThinkingLevel int64
+	SystemRaw     json.RawMessage
+	ToolsRaw      json.RawMessage
+	// SystemFingerprint 与 ToolsFingerprint 是本地页面亲和性校验值，不写入上游请求。
+	SystemFingerprint   string
+	ToolsFingerprint    string
 	Contents            []json.RawMessage
 	Turns               []generateTurnMeta
 	LastUserPrompt      string
@@ -371,6 +374,15 @@ func bodyMetaFrom(ctx context.Context) *GenerateBodyMeta {
 	return meta
 }
 
+// wireFieldFingerprint 返回系统指令或工具声明的稳定摘要；null/缺失字段返回空串。
+func wireFieldFingerprint(raw json.RawMessage) string {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 // buildGenerateBodyMeta 在编码 GenerateContent 时直接从结构体构造轻量元数据，不扫描或保留大媒体 Base64 字节
 // turns 是各轮在已编码正文中的字节，不含附件的轮次直接引用，为 nil 时逐轮编码
 func buildGenerateBodyMeta(request GenerateRequest, wire []any, turns []json.RawMessage) *GenerateBodyMeta {
@@ -397,6 +409,8 @@ func buildGenerateBodyMeta(request GenerateRequest, wire []any, turns []json.Raw
 			meta.ToolsRaw = raw
 		}
 	}
+	meta.SystemFingerprint = wireFieldFingerprint(meta.SystemRaw)
+	meta.ToolsFingerprint = wireFieldFingerprint(meta.ToolsRaw)
 	userRounds := 0
 	var contentsRaw []json.RawMessage
 	if wireContents, ok := wire[1].([]any); ok {
@@ -652,9 +666,11 @@ func parseGenerateBodyMeta(body []byte) *GenerateBodyMeta {
 		return nil
 	}
 	meta := &GenerateBodyMeta{
-		ThinkingLevel: bodyThinkingLevel(fields),
-		SystemRaw:     rawField(fields, 5),
-		ToolsRaw:      rawField(fields, 6),
+		ThinkingLevel:     bodyThinkingLevel(fields),
+		SystemRaw:         rawField(fields, 5),
+		ToolsRaw:          rawField(fields, 6),
+		SystemFingerprint: wireFieldFingerprint(rawField(fields, 5)),
+		ToolsFingerprint:  wireFieldFingerprint(rawField(fields, 6)),
 	}
 	_ = json.Unmarshal(fields[0], &meta.Model)
 	contents, ok := wireArray(fields[1])
