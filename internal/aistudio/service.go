@@ -178,7 +178,7 @@ func NewWorkerProtectedTransport(options WorkerProtectedTransportOptions) *Worke
 
 // DoProtected 写入 fresh proof 后经账户 WAA 运行时发送受保护生成请求（Playground/Build/写代码助手）
 // - binding 与页面提示词均取自关联函数结果后的 contents，页面提示词为最后一轮文本
-// - 同一账户页面重跑同一对话的 GenerateContent 时按官网 Rerun 流程不写入提示词
+// - Playground 页面是否 Rerun 由会话绑定标签页的 contents 决定，不使用跨标签页的全局历史猜测
 func (t *WorkerProtectedTransport) DoProtected(ctx context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
 	contents, err := linkedContents(request.Contents)
 	if err != nil {
@@ -195,20 +195,11 @@ func (t *WorkerProtectedTransport) DoProtected(ctx context.Context, request Gene
 		return nil, err
 	}
 	page := contentsText(contents[max(len(contents)-1, 0):])
-	if lease, ok := AccountLeaseFromContext(ctx); ok && rpc.Method == "GenerateContent" && t.runs.rerun(lease.Account().ID, request.turnChain.tipOf(request.Contents)) {
-		page = ""
-		rounds := 0
-		for _, content := range request.Contents {
-			if content.Role == RoleUser {
-				rounds++
-			}
-		}
-		ctx = context.WithValue(ctx, pageRerunKey{}, rounds)
-	}
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if rpc.Method == "GenerateContent" {
 		ctx = context.WithValue(ctx, pageModelKey{}, modelID)
 	}
+	rpc.ConversationKey = request.ConversationKey
 	return t.doPreparedDigest(ctx, prompt, digest, page, request.continuationProof, AccountSelection{
 		ModelID: modelID, Method: "generateContent", AccountID: strings.TrimSpace(request.AccountID),
 	}, rpc)
@@ -402,7 +393,8 @@ func (t *WorkerProtectedTransport) prepareProtectedRequest(
 	}
 	reportRequestPhase(ctx, RequestPhasePreparingWAA)
 	prepared, err := worker.Prepare(ctx, ProtectedRequest{
-		URL: rpc.URL, Headers: rpc.Header.Clone(), Body: rpc.Body, BodyParts: rpc.BodyParts, ProofAt: rpc.ProofAt, ProofPart: rpc.ProofPart,
+		URL: rpc.URL, Headers: rpc.Header.Clone(), ConversationKey: rpc.ConversationKey,
+		Body: rpc.Body, BodyParts: rpc.BodyParts, ProofAt: rpc.ProofAt, ProofPart: rpc.ProofPart,
 		Prompt: prompt, Digest: digest, PagePrompt: page, Proof: proof, Meta: rpc.Meta,
 	})
 	if err != nil {
@@ -1114,6 +1106,9 @@ func (s *PooledService) generateTurnsWith(request GenerateRequest, opts RequestO
 
 // Generate 占用支持目标模型的账户并发槽位生成事件流，事件流结束或取消时释放租约
 func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (<-chan Event, error) {
+	if request.ConversationKey == "" {
+		request.ConversationKey = ConversationKeyFromContext(ctx)
+	}
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if modelID == "" {
 		return nil, fmt.Errorf("%w: GenerateContent model 不能为空", ErrInvalidArgument)

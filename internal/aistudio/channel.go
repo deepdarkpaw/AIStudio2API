@@ -85,6 +85,20 @@ func APIKeyFromContext(ctx context.Context) string {
 	return key
 }
 
+type conversationKeyContextKey struct{}
+
+// ContextWithConversationKey 把调用方提供的会话亲和键放入请求上下文。
+// 该键只用于页面绑定，不会写入 AI Studio 上游正文。
+func ContextWithConversationKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, conversationKeyContextKey{}, key)
+}
+
+// ConversationKeyFromContext 返回调用方提供的会话亲和键，没有时为空。
+func ConversationKeyFromContext(ctx context.Context) string {
+	key, _ := ctx.Value(conversationKeyContextKey{}).(string)
+	return key
+}
+
 type accountContextKey struct{}
 
 // ContextWithAccount 返回带有请求指定账户的上下文，账户池只用该账户
@@ -105,11 +119,14 @@ func ContextWithAccountScope(ctx context.Context, accountIDs []string) context.C
 	return context.WithValue(ctx, accountScopeContextKey{}, append([]string{}, accountIDs...))
 }
 
-// ContextWithSelectionScope 将 source 中的 API key、准入账户范围快照与指定账户复制到 ctx
+// ContextWithSelectionScope 将 source 中的 API key、准入账户范围快照、会话亲和键与指定账户复制到 ctx
 // 供跨请求或后台操作沿用发起请求时的选号范围
 func ContextWithSelectionScope(ctx, source context.Context) context.Context {
 	if key, ok := source.Value(apiKeyContextKey{}).(string); ok {
 		ctx = ContextWithAPIKey(ctx, key)
+	}
+	if key, ok := source.Value(conversationKeyContextKey{}).(string); ok {
+		ctx = ContextWithConversationKey(ctx, key)
 	}
 	if scope, ok := source.Value(accountScopeContextKey{}).([]string); ok {
 		ctx = ContextWithAccountScope(ctx, scope)

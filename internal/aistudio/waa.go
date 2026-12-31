@@ -13,15 +13,17 @@ import (
 // Proof 非空时直接写入并发送；ProofAt 为 Body 中 proof 占位 null 的起始字节偏移
 // BodyParts 非空时按分段零拷贝发送，ProofPart 指定 proof 占位段下标
 type ProtectedRequest struct {
-	URL        string
-	Headers    http.Header
-	Body       []byte
-	BodyParts  [][]byte
-	ProofAt    int
-	ProofPart  int
-	Prompt     string
-	PagePrompt string
-	Proof      string
+	URL     string
+	Headers http.Header
+	// ConversationKey 只用于 Camoufox 页面池的会话亲和性，不会写入网络请求。
+	ConversationKey string
+	Body            []byte
+	BodyParts       [][]byte
+	ProofAt         int
+	ProofPart       int
+	Prompt          string
+	PagePrompt      string
+	Proof           string
 	// Digest 是直接作为 proof 摘要的 binding，为空时取 Prompt 的 SHA-256
 	Digest string
 	// Meta 是预解析的 GenerateContent 轻量元数据，为空时按需从 Body 解析

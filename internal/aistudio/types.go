@@ -457,6 +457,8 @@ type EgressRule struct {
 type GenerateRequest struct {
 	ID    string `json:"id"`
 	Model string `json:"model"`
+	// ConversationKey 是调用方提供的逻辑会话亲和键，只用于本地页面绑定，不写入上游协议。
+	ConversationKey string `json:"-"`
 	// System 是系统指令的各段文本
 	System    []string         `json:"system,omitempty"`
 	Contents  []Content        `json:"contents"`

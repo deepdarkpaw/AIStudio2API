@@ -33,9 +33,11 @@ type RPCRequest struct {
 	URL       string
 	AccountID string
 	RequestID string
-	Header    http.Header
-	Body      []byte
-	BodyParts [][]byte
+	// ConversationKey 只在本地 WAA 页面池中选择 Temporary chat，不随 RPC 发送。
+	ConversationKey string
+	Header          http.Header
+	Body            []byte
+	BodyParts       [][]byte
 	// ProofAt 是 Body 中 WAA proof 占位 null 的起始字节偏移
 	// BodyParts 非空时改为由 ProofPart 指定占位段下标（未分段时为 -1）
 	ProofAt   int

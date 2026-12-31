@@ -30,11 +30,13 @@ import (
 type GenerateTurn struct {
 	Body []byte
 	// Contents 可选：已归一化的每轮对话指纹（内联媒体与转 Drive 引用同形），为空时由 Body 解析
-	Contents   []json.RawMessage
-	ProofStart int
-	ProofEnd   int
-	Digest     string
-	Result     string
+	Contents []json.RawMessage
+	// ConversationKey 是调用方提供的逻辑会话亲和键，只在本地标签页池中使用。
+	ConversationKey string
+	ProofStart      int
+	ProofEnd        int
+	Digest          string
+	Result          string
 	// Step 在进入每个界面步骤与页面发出 GenerateContent 时回调
 	Step func(GenerateStep)
 }
@@ -71,6 +73,8 @@ const (
 	pageSendTimeout = 30 * time.Second
 	// functionTabReserveDuration 是函数调用完成后为回传函数结果保留标签页不被其他对话抢占的时长
 	functionTabReserveDuration = 2 * time.Minute
+	// conversationAffinityTTL 是 Temporary chat 绑定在无请求后保留的最长时间
+	conversationAffinityTTL = 5 * time.Minute
 )
 
 func (turn GenerateTurn) report(step GenerateStep) {
@@ -91,6 +95,13 @@ type chatTab struct {
 	busy bool
 	// contents 是标签页上一轮成功完成的 GenerateContent 的 contents，页面没有对话或上一轮未成功完成时为空
 	contents []json.RawMessage
+	// conversationKey 是当前 Temporary chat 的逻辑会话键；空值表示未绑定显式会话。
+	conversationKey string
+	// conversationImplicit 表示没有外部 key 时按完整历史匹配的短期隐式绑定。
+	conversationImplicit    bool
+	conversationLastUsed    time.Time
+	conversationExpiryTimer *time.Timer
+	conversationExpiryGen   uint64
 	// rerunContents 是上一轮收到 200 响应头但在流完成前中止时的 contents，若页面最后一轮渲染了 Rerun 按钮则同对话重试时直接 Rerun 而不重新粘贴
 	rerunContents []json.RawMessage
 	// model 是标签页当前选中的官网模型（models/<id> 形式），用于减少重复切模型操作
@@ -1620,9 +1631,9 @@ func (worker *Worker) Generate(ctx context.Context, turn GenerateTurn) (response
 	var tab *chatTab
 	model := generateModel(turn.Body)
 	if turn.Result != "" {
-		tab, err = worker.acquireFunctionChat(contents)
+		tab, err = worker.acquireFunctionChat(contents, turn.ConversationKey)
 	} else {
-		tab, err = worker.acquireChat(acquireCtx, model)
+		tab, err = worker.acquireChat(acquireCtx, model, turn.ConversationKey, contents)
 	}
 	var unboost func()
 	if err == nil {
@@ -2442,9 +2453,53 @@ func (worker *Worker) clickHovered(ctx context.Context, contextID, selector, pat
 	return nil
 }
 
-// acquireChat 取得空闲的界面对话标签页并标为忙碌（跳过仍在函数结果预留期内的标签页）
-// 优先级：同模型空白页 > 其余空白页 > 同模型非空白页 > 其余空闲页；无空闲页时等待重置或后台新建标签页
-func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, error) {
+// stopConversationExpiryLocked 取消标签页上的会话亲和过期计时器；调用方持有 worker.mu。
+func stopConversationExpiryLocked(tab *chatTab) {
+	tab.conversationExpiryGen++
+	if tab.conversationExpiryTimer != nil {
+		tab.conversationExpiryTimer.Stop()
+		tab.conversationExpiryTimer = nil
+	}
+}
+
+// scheduleConversationExpiryLocked 在会话空闲 TTL 到期后异步清空 Temporary chat；调用方持有 worker.mu。
+func (worker *Worker) scheduleConversationExpiryLocked(tab *chatTab) {
+	stopConversationExpiryLocked(tab)
+	if (tab.conversationKey == "" && !tab.conversationImplicit) || tab.conversationLastUsed.IsZero() {
+		return
+	}
+	gen := tab.conversationExpiryGen
+	delay := time.Until(tab.conversationLastUsed.Add(conversationAffinityTTL))
+	if delay < 0 {
+		delay = 0
+	}
+	tab.conversationExpiryTimer = time.AfterFunc(delay, func() {
+		worker.expireConversation(tab, gen)
+	})
+}
+
+// expireConversation 在会话空闲 TTL 到期后回收页面绑定；进行中的请求结束后由下一次检查继续回收。
+func (worker *Worker) expireConversation(tab *chatTab, gen uint64) {
+	worker.mu.Lock()
+	if worker.closed || tab.conversationExpiryGen != gen || (tab.conversationKey == "" && !tab.conversationImplicit) {
+		worker.mu.Unlock()
+		return
+	}
+	if tab.busy || tab.resetting || time.Now().Before(tab.awaitingFunctionUntil) {
+		tab.conversationLastUsed = time.Now()
+		worker.scheduleConversationExpiryLocked(tab)
+		worker.mu.Unlock()
+		return
+	}
+	tab.resetting = true
+	worker.syncReadyPages()
+	worker.mu.Unlock()
+	go worker.resetChat(tab)
+}
+
+// acquireChat 取得与 conversationKey 绑定的界面对话标签页并标为忙碌。
+// 已绑定会话只复用自己的标签页；新会话只取得空白标签页，不会破坏其他会话的页面。
+func (worker *Worker) acquireChat(ctx context.Context, model, conversationKey string, contents []json.RawMessage) (*chatTab, error) {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	waited := false
@@ -2454,50 +2509,77 @@ func (worker *Worker) acquireChat(ctx context.Context, model string) (*chatTab, 
 		}
 		now := time.Now()
 		resetting := false
-		var cleanSame, clean, fallbackSame, fallback *chatTab
+		boundBusy := false
+		var bound, compatible, cleanSame, clean *chatTab
+		compatibleCount := 0
 		for _, tab := range worker.chats {
-			if !tab.busy {
-				if now.Before(tab.awaitingFunctionUntil) {
-					continue
-				}
-				sameModel := model != "" && tab.model == model
-				if tab.contents == nil && !tab.unsent {
-					if sameModel && cleanSame == nil {
-						cleanSame = tab
+			resetting = resetting || tab.resetting
+			if tab.conversationKey != "" {
+				if conversationKey != "" && tab.conversationKey == conversationKey {
+					if tab.busy || now.Before(tab.awaitingFunctionUntil) || tab.resetting {
+						boundBusy = true
+					} else if model == "" || tab.model == "" || tab.model == model {
+						if len(contents) == 0 || tab.contents == nil || nextChatAction(tab.contents, contents) != chatNew {
+							if bound == nil || tab.conversationLastUsed.After(bound.conversationLastUsed) {
+								bound = tab
+							}
+						}
 					}
-					if clean == nil {
-						clean = tab
-					}
-				}
-				if sameModel && fallbackSame == nil {
-					fallbackSame = tab
-				}
-				if fallback == nil {
-					fallback = tab
 				}
 				continue
 			}
-			resetting = resetting || tab.resetting
+			if tab.busy || tab.resetting || now.Before(tab.awaitingFunctionUntil) {
+				continue
+			}
+			if conversationKey == "" && len(contents) > 0 && tab.contents != nil && !tab.unsent {
+				action := nextChatAction(tab.contents, contents)
+				if action == chatContinue || action == chatRerun {
+					compatibleCount++
+					if compatibleCount == 1 {
+						compatible = tab
+					} else {
+						// 相同历史命中多个未绑定页面时不猜测，后面使用空白页隔离。
+						compatible = nil
+					}
+				}
+			}
+			if tab.contents == nil && !tab.unsent {
+				sameModel := model != "" && tab.model == model
+				if sameModel && cleanSame == nil {
+					cleanSame = tab
+				}
+				if clean == nil {
+					clean = tab
+				}
+			}
 		}
-		chosen := cleanSame
-		if chosen == nil {
-			chosen = clean
+		chosen := bound
+		if chosen == nil && conversationKey == "" {
+			chosen = compatible
 		}
-		if chosen == nil {
-			chosen = fallbackSame
-		}
-		if chosen == nil {
-			chosen = fallback
+		if chosen == nil && !boundBusy {
+			chosen = cleanSame
+			if chosen == nil {
+				chosen = clean
+			}
 		}
 		if chosen != nil {
 			stopIdlePrepare(chosen)
 			stopExtraTabTimer(chosen)
+			stopConversationExpiryLocked(chosen)
 			chosen.busy = true
 			chosen.awaitingFunctionUntil = time.Time{}
+			if conversationKey != "" {
+				chosen.conversationKey = conversationKey
+				chosen.conversationLastUsed = now
+			}
 			worker.useTab(chosen.contextID)
 			return chosen, nil
 		}
-		// 若有标签页正进行可中断的空闲准备，立即取消让它释放给前台请求
+		// 同一会话已有请求在运行时必须等待，不能偷偷打开第二个页面造成上下文交错。
+		if boundBusy {
+			resetting = true
+		}
 		for _, tab := range worker.chats {
 			if tab.idlePrepCancel != nil {
 				tab.idlePrepCancel()
@@ -2605,11 +2687,27 @@ func (worker *Worker) loadChat(ctx context.Context, options Options) (*chatTab, 
 	return &chatTab{contextID: contextID, page: loaded.page, model: loaded.model}, nil
 }
 
-// releaseChat 结束标签页上的一轮对话；completed 表示本轮成功完成，标签页未退役时立即在后台新开对话，下一轮在空白对话中直接输入
+// releaseChat 结束标签页上的一轮对话；绑定了会话键的页面保留为该会话的 Temporary chat，未绑定页面沿用旧的成功后清空策略。
 func (worker *Worker) releaseChat(tab *chatTab, completed bool) {
 	worker.mu.Lock()
 	stopIdlePrepare(tab)
 	retired := worker.tabs[tab.contextID] != nil && worker.tabs[tab.contextID].retired
+	if (tab.conversationKey != "" || tab.conversationImplicit || completed && tab.conversationKey == "") && !retired {
+		if completed && tab.conversationKey == "" {
+			tab.conversationImplicit = true
+		}
+		tab.conversationLastUsed = time.Now()
+		schedule := tab.conversationExpiryTimer == nil || completed
+		tab.busy = false
+		if schedule {
+			worker.scheduleConversationExpiryLocked(tab)
+		}
+		worker.scheduleExtraTabReclaim(tab)
+		worker.notifyChats()
+		worker.mu.Unlock()
+		worker.finishRequest(tab.contextID)
+		return
+	}
 	reset := completed && !worker.closed && !retired
 	if reset {
 		tab.resetting = true
@@ -2764,6 +2862,10 @@ func (worker *Worker) resetChat(tab *chatTab) {
 	cancel()
 	worker.mu.Lock()
 	closed := worker.closed
+	stopConversationExpiryLocked(tab)
+	tab.conversationKey = ""
+	tab.conversationImplicit = false
+	tab.conversationLastUsed = time.Time{}
 	tab.busy, tab.resetting = false, false
 	needIdleSwitch := !closed && tab.desiredModel != "" && tab.desiredModel != tab.model && !tab.unselectable[tab.desiredModel] &&
 		worker.chatsChanged == nil && worker.inputWaiterCount().Load() == 0

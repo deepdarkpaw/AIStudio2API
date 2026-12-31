@@ -170,7 +170,7 @@ func (metadata *accessLogMetadata) finished(status int, disconnected bool) Acces
 	return AccessLog{
 		Status: status, FirstEvent: metadata.firstEvent, FirstOutput: metadata.firstOutput,
 		LastOutput: metadata.lastOutput, OutputChunks: metadata.outputChunks, ReasoningChunks: metadata.reasoningChunks, MaxChunkGap: metadata.maxChunkGap,
-		NonStream: metadata.nonStream,
+		NonStream:     metadata.nonStream,
 		TrailingError: metadata.trailingError, QueueWait: metadata.queueWait, AttemptStart: metadata.attemptStart, Proof: metadata.proof,
 		UpstreamBytes: metadata.upstreamBytes, Usage: metadata.usage, ToolCalls: metadata.toolCalls,
 		ReplyTool: metadata.replyTool, ReplyToolCalls: metadata.replyToolCalls, ReplyToolContinuations: metadata.replyToolContinuations,
@@ -792,6 +792,9 @@ func authMiddleware(keyState func() (string, map[string][]string), next http.Han
 				ctx = aistudio.ContextWithAccountScope(ctx, scope)
 			}
 			r = r.WithContext(ctx)
+		}
+		if conversationKey := conversationKeyFromRequest(r); conversationKey != "" {
+			r = r.WithContext(aistudio.ContextWithConversationKey(r.Context(), conversationKey))
 		}
 		markAccessLogAuthorized(r.Context(), label)
 		next.ServeHTTP(w, r)

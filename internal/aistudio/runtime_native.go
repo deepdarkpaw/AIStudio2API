@@ -585,7 +585,8 @@ func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerato
 	body, proofAt := materializeProtectedBody(request)
 	worker.setPhase(WorkerBusy)
 	response, err := generator.Generate(ctx, camoufoxnative.GenerateTurn{
-		Body: body, Contents: contents, ProofStart: proofAt, ProofEnd: proofAt + len("null"), Digest: digest, Result: result,
+		Body: body, Contents: contents, ConversationKey: request.ConversationKey,
+		ProofStart: proofAt, ProofEnd: proofAt + len("null"), Digest: digest, Result: result,
 		Step: func(step camoufoxnative.GenerateStep) {
 			if step == camoufoxnative.StepSent {
 				if onSent := camoufoxnative.ProtectedSent(ctx); onSent != nil {
