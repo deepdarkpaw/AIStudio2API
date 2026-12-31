@@ -5,6 +5,7 @@
 *.dylib
 /aistudio2api
 /dist/
+/release/
 
 # 本地配置与运行状态
 .env
